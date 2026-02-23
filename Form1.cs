@@ -86,16 +86,10 @@ namespace exMixer
 
             m_cancellationTokenSource = new CancellationTokenSource();
 
-            mPersistControl1.SetControlledObject(m_objMixer);
-            mMixerList1.SetControlledObject(m_objMixer);
-            mPreviewControlMixer1.SetControlledObject(m_objMixer);
-            mFileSeeking1.SetControlledObject(m_objMixer);
-            mFileState1.SetControlledObject(m_objMixer);
-            mFormatControl1.SetControlledObject(m_objMixer);
-            mRenderersList1.SetSourceObject(m_objMixerPGM);
-            mMixerBackground1.SetControlledObject(m_objMixer);
-            mAudioMeter1.SetControlledObject(m_objMixerPGM);
-            mAudioMeter2.SetControlledObject(m_objMixer);
+            mixerStreamId = "preview_bus";
+            mixerPGMStreamId = "program_bus";
+
+            BindMixerControls();
             // mAudioMeter1.SizeChanged += new EventHandler(mAudioMeter1_SizeChanged);
             mElementsTree1.SetControlledObject(m_objMixer);
             mScenesCombo1.SetControlledObject(m_objMixer);
@@ -118,6 +112,9 @@ namespace exMixer
 
             m_masterMixer = new MMixerClass();
             m_masterMixer.ObjectStart(null);
+
+            button9.Text = "TAKE";
+            button10.Text = "COPY TO PGM";
            
         }
 
@@ -146,6 +143,160 @@ namespace exMixer
         void mScenesCombo1_OnActiveSceneChange(object sender, EventArgs e)
         {
             mElementsTree1.UpdateTree(false);
+        }
+
+        private void BindMixerControls()
+        {
+            mPersistControl1.SetControlledObject(m_objMixer);
+            mMixerList1.SetControlledObject(m_objMixer);
+            mPreviewControlMixer1.SetControlledObject(m_objMixer);
+            mFileSeeking1.SetControlledObject(m_objMixer);
+            mFileState1.SetControlledObject(m_objMixer);
+            mFormatControl1.SetControlledObject(m_objMixer);
+            mMixerBackground1.SetControlledObject(m_objMixer);
+            mAudioMeter2.SetControlledObject(m_objMixer);
+
+            mRenderersList1.SetSourceObject(m_objMixerPGM);
+            mAudioMeter1.SetControlledObject(m_objMixerPGM);
+            mElementsTree1.SetControlledObject(m_objMixer);
+            mScenesCombo1.SetControlledObject(m_objMixer);
+            mElementsTree2.SetControlledObject(m_objMixerPGM);
+            mScenesCombo2.SetControlledObject(m_objMixerPGM);
+        }
+
+        private MElement FindForeground(IMElements sceneElements)
+        {
+            sceneElements.ElementsGetCount(out int elementCount);
+            for (int i = 0; i < elementCount; i++)
+            {
+                sceneElements.ElementsGetByIndex(i, out MElement element);
+                element.ElementGet(out string eType, out string _);
+                if (eType == "foreground")
+                {
+                    return element;
+                }
+            }
+
+            return null;
+        }
+
+        private void ClearElementChildren(IMElements parent)
+        {
+            parent.ElementsGetCount(out int count);
+            for (int i = count - 1; i >= 0; i--)
+            {
+                parent.ElementsGetByIndex(i, out MElement element);
+                element.ElementDetach(0.0);
+            }
+        }
+
+        private void CopyForegroundElements(IMElements sourceParent, IMElements targetParent, HashSet<string> usedStreamIds)
+        {
+            sourceParent.ElementsGetCount(out int childCount);
+            for (int i = 0; i < childCount; i++)
+            {
+                sourceParent.ElementsGetByIndex(i, out MElement child);
+                child.ElementGet(out string eType, out string eXml);
+
+                targetParent.ElementsAdd("", eType, eXml, out MElement newChild, 0.0);
+
+                string streamId = Regex.Match(eXml ?? string.Empty, @"stream_id='([^']*)'").Groups[1].Value;
+                if (!string.IsNullOrEmpty(streamId))
+                {
+                    usedStreamIds.Add(streamId);
+                }
+
+                CopyForegroundElements((IMElements)child, (IMElements)newChild, usedStreamIds);
+            }
+        }
+
+        private void CopyActiveScene(MMixerClass sourceMixer, MMixerClass targetMixer)
+        {
+            sourceMixer.ScenesActiveGet(out string _, out int _, out IMElements sourceScene);
+            targetMixer.ScenesActiveGet(out string _, out int _, out IMElements targetScene);
+
+            MElement sourceForeground = FindForeground(sourceScene);
+            MElement targetForeground = FindForeground(targetScene);
+
+            if (sourceForeground == null || targetForeground == null)
+            {
+                throw new Exception("Foreground element is missing in source or target scene.");
+            }
+
+            ClearElementChildren((IMElements)targetForeground);
+
+            HashSet<string> usedStreamIds = new HashSet<string>();
+            CopyForegroundElements((IMElements)sourceForeground, (IMElements)targetForeground, usedStreamIds);
+
+            targetMixer.StreamsGetCount(out int targetStreamCount);
+            for (int i = targetStreamCount - 1; i >= 0; i--)
+            {
+                targetMixer.StreamsGetByIndex(i, out string _, out MItem targetStreamItem);
+                targetMixer.StreamsRemove(targetStreamItem, 0.0);
+            }
+
+            sourceMixer.StreamsBackgroundGet(out string bgPath, out MItem _);
+            if (!string.IsNullOrEmpty(bgPath))
+            {
+                targetMixer.StreamsBackgroundSet(null, bgPath, "", out MItem _, 0.0);
+            }
+
+            sourceMixer.StreamsGetCount(out int sourceStreamCount);
+            for (int i = 0; i < sourceStreamCount; i++)
+            {
+                sourceMixer.StreamsGetByIndex(i, out string streamId, out MItem sourceStreamItem);
+                if (!usedStreamIds.Contains(streamId))
+                {
+                    continue;
+                }
+
+                sourceStreamItem.FileNameGet(out string filePath);
+                sourceStreamItem.FilePosGet(out double position);
+                ((IMProps)sourceStreamItem).PropsGet("loop", out string loopValue);
+                string loopAttribute = loopValue == "true" ? "loop=true" : string.Empty;
+
+                if (filePath == "MLive" && mMixerList1.streamIdLiveName.ContainsKey(streamId))
+                {
+                    targetMixer.StreamsAdd(streamId, null, "mp://" + mMixerList1.streamIdLiveName[streamId], "live", out MItem _, 0.0);
+                }
+                else
+                {
+                    targetMixer.StreamsAdd(streamId, null, filePath, loopAttribute, out MItem newStream, 0.0);
+                    newStream.FilePosSet(position, 1.0);
+                }
+            }
+
+            targetMixer.ObjectStart(null);
+        }
+
+        private void TakeSwapPreviewProgram()
+        {
+            MMixerClass tempMixer = new MMixerClass();
+            tempMixer.ObjectNameSet("exMixerTakeTemp");
+            tempMixer.ObjectStart(null);
+
+            try
+            {
+                CopyActiveScene(m_objMixerPGM, tempMixer);
+                CopyActiveScene(m_objMixer, m_objMixerPGM);
+                CopyActiveScene(tempMixer, m_objMixer);
+
+                m_objMixer.PreviewWindowSet("", panel19.Handle.ToInt32());
+                m_objMixer.PreviewEnable("", 1, 1);
+                m_objMixerPGM.PreviewWindowSet("", panel1.Handle.ToInt32());
+                m_objMixerPGM.PreviewEnable("", 1, 1);
+
+                mElementsTree1.UpdateTree(true);
+                mElementsTree2.UpdateTree(true);
+                mScenesCombo1.UpdateCombo();
+                mScenesCombo2.UpdateCombo();
+                mMixerList1.UpdateList(true);
+            }
+            finally
+            {
+                tempMixer.ObjectClose();
+                Marshal.ReleaseComObject(tempMixer);
+            }
         }
 
         private void Form1_FormClosed(object sender, FormClosedEventArgs e)
@@ -740,253 +891,17 @@ namespace exMixer
 
         private void button9_Click(object sender, EventArgs e)
         {
-            //    
-            Dictionary<string, string> streamIdLiveName0 = new Dictionary<string, string>(); // Map source streamId to its live source name 
-
             try
             {
-                double pos = 0.0;
-                string loopBool = "";
-                MItem pgmItem;
-                // Get the active scene from m_objMixer
-                m_objMixer.ScenesActiveGet(out string sourceSID, out int sourceSIndex, out IMElements sourceElements);
-                m_objMixer.StreamsBackgroundGet(out string BGPath, out MItem pBG);
-                // Get the active scene from m_objMixerPGM (default scene)
-                m_objMixerPGM.ScenesActiveGet(out string pgmSID, out int pgmSIndex, out IMElements pgmElements);
-
-                // Get the foreground element in PGM's active scene (default exist)
-                MElement pgmForegroundElement = null;
-                if (mElementsTree2.SelectedElement != null)
-                {
-                    pgmForegroundElement = mElementsTree2.SelectedElement;
-                }
-                else
-                {
-                    pgmElements.ElementsGetCount(out int existingCount);
-                    for (int i = 0; i < existingCount; i++)
-                    {
-                        pgmElements.ElementsGetByIndex(i, out MElement element);
-                        element.ElementGet(out string eType, out string _);
-                        if (eType == "foreground")
-                        {
-                            pgmForegroundElement = element;
-                            break;
-                        }
-                    }
-                }
-                if (pgmForegroundElement == null)
-                {
-                    throw new Exception("PGM foreground element not found.");
-                }
-                // Automatically select the foreground node in mElementsTree2
-                mElementsTree2.SelectedElement = pgmForegroundElement;
-                // Find the foreground element in the source scene
-                MElement sourceForegroundElement = null;
-                sourceElements.ElementsGetCount(out int sourceCount);
-                for (int i = 0; i < sourceCount; i++)
-                {
-                    sourceElements.ElementsGetByIndex(i, out MElement element);
-                    element.ElementGet(out string eType, out string _);
-                    if (eType == "foreground")
-                    {
-                        sourceForegroundElement = element;
-                        break;
-                    }
-                }
-
-                // Dictionary to store streamID to file path or live source mappings
-                Dictionary<string, (string filePath, bool isLive)> streamInfo = new Dictionary<string, (string, bool)>();
-
-                // Recursively process all child and subchild elements under the source foreground
-                if (sourceForegroundElement != null)
-                {
-                    void ProcessElements(IMElements parentElement, IMElements targetParent)
-                    {
-                        // count and remove existing elements
-
-                        // Remove all existing elements under the target parent (PGM foreground)
-                        ((IMElements)targetParent).ElementsGetCount(out int eCount);
-                        for (int k = eCount - 1; k >= 0; k--)
-                        {
-                            ((IMElements)targetParent).ElementsGetByIndex(k, out MElement existingElement);
-                            existingElement.ElementDetach(0.0);
-                        }
-                        mElementsTree2.UpdateTree(false);
-
-                        parentElement.ElementsGetCount(out int childCount);
-                        for (int i = 0; i < childCount; i++)
-                        {
-                            parentElement.ElementsGetByIndex(i, out MElement childElement);
-                            childElement.ElementGet(out string eType, out string eXML);
-
-                            try
-                            {
-                                // Add the element to the target parent (PGM foreground or its subchildren)
-                                MElement newElement;
-                                ((IMElements)targetParent).ElementsAdd("", eType, eXML, out newElement, 0.0);
-
-                                //if (eType == "video")
-                                //{
-
-                                //string xmlString = eXML.ToString();
-                                //// Parse the XML string
-                                //XElement root = XElement.Parse(xmlString);
-                                //// Find the video element and get the stream_id attribute
-                                //string streamId = root.Element("video").Attribute("stream_id").Value;
-
-                                string exml = eXML.ToString();
-                                string streamId = Regex.Match(exml, @"stream_id='([^']*)'").Groups[1].Value;
-
-                                if (!string.IsNullOrEmpty(streamId))
-                                {
-                                    // Collect stream information
-                                    m_objMixer.StreamsGetCount(out int streamCount);
-                                    for (int j = 0; j < streamCount; j++)
-                                    {
-                                        m_objMixer.StreamsGetByIndex(j, out string currentStreamId, out MItem streamItem);
-                                        if (currentStreamId == streamId && streamItem != null)
-                                        {
-                                            streamItem.FilePosGet(out pos);
-                                            ((IMProps)streamItem).PropsGet("loop", out loopBool);
-                                            streamItem.FileNameGet(out string filePath);
-
-                                            if (!string.IsNullOrEmpty(filePath) && !streamInfo.ContainsKey(streamId))
-                                            {
-                                                streamInfo.Add(streamId, (filePath, filePath.StartsWith("MLive")));
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                                //}
-
-                                // Recursively process child elements
-                                ((IMElements)childElement).ElementsGetCount(out int subChildCount);
-                                if (subChildCount > 0)
-                                {
-                                    ProcessElements((IMElements)childElement, (IMElements)newElement);
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Console.WriteLine($"Error processing element {i}: {ex.Message}");
-                            }
-                        }
-                    }
-
-                    // Start processing from the source foreground to the PGM foreground
-                    ProcessElements((IMElements)sourceForegroundElement, (IMElements)pgmForegroundElement);
-
-                    // Add streams to m_objMixerPGM
-
-                    foreach (var stream in streamInfo)
-                    {
-                        try
-                        {
-                            // Check if stream already exists in m_objMixerPGM
-                            m_objMixerPGM.StreamsGetCount(out int pgmStreamCount);
-                            Dictionary<string, string> streamIdMapping = new Dictionary<string, string>(); // Map source streamId to new PGM streamId
-                            int liveSourceCounter = 1;
-                            bool streamExists = false;
-                            for (int j = 0; j < pgmStreamCount; j++)
-                            {
-                                m_objMixerPGM.StreamsGetByIndex(j, out string existingStreamId, out pgmItem);
-
-
-                                if (existingStreamId.StartsWith("MLive"))
-                                {
-                                    string numberPart = existingStreamId.Replace("MLive", "");
-                                    if (int.TryParse(numberPart, out int number))
-                                    {
-                                        liveSourceCounter = Math.Max(liveSourceCounter, number + 1);
-                                    }
-                                }
-
-                                if (existingStreamId == stream.Key)
-                                {
-                                    //if you want any existing streams to be added again make streamexist false,
-                                    //if set to true existing streams will no be added new position will also not updated
-                                    streamExists = true;
-                                    break;
-                                }
-                            }
-                            if (!streamExists)
-                            {
-                                if (stream.Value.isLive)
-                                {
-                                    MLiveClass liveSource = new MLiveClass();
-                                    //liveSource.DeviceSet(stream.Value.deviceType ?? "video", stream.Value.deviceName ?? "", stream.Value.deviceParam ?? "");
-                                    //liveSource.ObjectStart(null);
-                                    string mpSource = $"MLive{liveSourceCounter:D3}";
-                                    streamIdMapping.Add(stream.Key, mpSource);
-                                    foreach (var item in mMixerList1.streamIdLiveName)
-                                    {
-                                        if (stream.Key == item.Key)
-                                        {
-                                           
-                                            
-                                            streamIdLiveName0.Add(item.Key, item.Value);
-                                            //m_objMixerPGM.StreamsAdd(item.Key, null, "mp://" + item.Value, "", out MItem pLive, 0.0);
-                                            m_objMixerPGM.StreamsAdd(item.Key, null, "mp://" + item.Value, "live transition=fade duration=2.5", out MItem pLive, 2.0);
-                                            // m_objMixerPGM.StreamsAdd(item.Key, mpSource, "live_src", "external_object='false'", out MItem pLive, 0.0);
-                                           // m_objMixerPGM.StreamsAdd(item.Key, null, item.Value, "external_object='false'", out MItem pLive, 0.0);
-                                           // ((IMProps)pLive).PropsSet("trans_pos", "0.5");
-
-                                            m_objMixerPGM.StreamsBackgroundSet(null, BGPath, "fade", out MItem TItem, 2.0);
-                                        }
-
-
-                                    }
-                                    //if (streamName=)
-
-                                    //m_objMixerPGM.StreamsAdd(stream.Key, null, "", "live", out MItem plive, 0.0);
-
-                                    // m_objMixerPGM.StreamsAdd(stream.Key, null, "live_src", "external_object='false'", out MItem pLive, 0.0);
-                                    //if (liveSourceCounter > 1)
-                                    //{
-                                    //    m_objMixerPGM.StreamsAdd(, null, "mp://" + linkName, "", out MItem pLive, 0.0);
-                                    //}
-                                    //else { m_objMixerPGM.StreamsAdd(stream.Key, null, "mp://MLive", "", out MItem pLive, 0.0); }
-
-                                    //liveSourceCounter++;
-                                }
-                                else
-                                {
-
-                                    string loopAttribute = loopBool == "true" ? "loop=true" : "";
-                                    m_objMixerPGM.StreamsBackgroundSet(null, BGPath, "fade", out MItem TItem, 0.0);
-                                    m_objMixerPGM.StreamsAdd(stream.Key, null, stream.Value.filePath, loopAttribute, out MItem pFile, 0.0);
-                                    pFile.FilePosSet(pos, 1.0);
-
-                                    // Set position on the newly added stream
-
-                                    //     m_objMixerPGM.StreamsAdd(stream.Key, null, stream.Value.filePath, "loop=true", out MItem pFile, 0.0);
-
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine($"Error adding stream {stream.Key}: {ex.Message}");
-                        }
-                    }
-                }
-
-                // Verify elements were added
-                ((IMElements)pgmForegroundElement).ElementsGetCount(out int newChildCount);
-                Console.WriteLine($"Number of child elements under PGM foreground: {newChildCount}");
-
-                // Update PGM controls and preview
-                mElementsTree2.UpdateTree(true);
-                mScenesCombo2.UpdateCombo();
-                m_objMixerPGM.PreviewWindowSet("", panel1.Handle.ToInt32());
-                m_objMixerPGM.PreviewEnable("", 0, 1);
-                m_objMixerPGM.ObjectStart(null);
-                mFormatControl1.UpdateFormats_2ch();
+                TakeSwapPreviewProgram();
+                m_objLive.DeviceSet("mplink", "mp://exMixerPGM", "");
+                m_objLive.PreviewWindowSet("", panel19.Handle.ToInt32());
+                m_objLive.PreviewEnable("", 0, 1);
+                m_objLive.ObjectStart(null);
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Error copying scene to PGM: {ex.Message}", "Error",
+                MessageBox.Show($"Error during PGM/Preview swap: {ex.Message}", "Error",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
 
@@ -1786,7 +1701,7 @@ namespace exMixer
                 catch { }
 
             }
-            if (trackBar2.Value == 0)
+            if (trackBar1.Value == 0)
             {
                 try
                 {
@@ -2003,7 +1918,7 @@ namespace exMixer
                         pgmVideoElement = childElement;
                 }
 
-                if (trackBar2.Value == 0)
+                if (trackBar1.Value == 0)
                 {
                     // Enable mp://exMixer, disable mp://exMixerPGM
                     ((IMProps)streamMixer).PropsSet("show", "1");
@@ -2014,7 +1929,7 @@ namespace exMixer
                         pgmVideoElement.ElementSet("", $"stream_id='{mixerPGMStreamId}' h=1 w=1 show=0", 0.5);
                     Console.WriteLine("Switched preview and NDI output to mp://exMixer");
                 }
-                else if (trackBar2.Value == 1)
+                else if (trackBar1.Value == 1)
                 {
                     // Enable mp://exMixerPGM, disable mp://exMixer
                     ((IMProps)streamMixer).PropsSet("show", "0");
@@ -2291,38 +2206,16 @@ namespace exMixer
                     masterScene.ElementsAdd("", "foreground", "", out foregroundElement, 0.0);
                 }
 
-                // Add or update video elements for each stream
-                MElement mixerVideoElement = null, pgmVideoElement = null;
+                // Rebuild output layers to avoid duplicated/overlapping video elements.
                 ((IMElements)foregroundElement).ElementsGetCount(out int childCount);
-                for (int i = 0; i < childCount; i++)
+                for (int i = childCount - 1; i >= 0; i--)
                 {
                     ((IMElements)foregroundElement).ElementsGetByIndex(i, out MElement childElement);
-                    childElement.ElementGet(out string _, out string eXML);
-                    string streamId = Regex.Match(eXML, @"stream_id='([^']*)'").Groups[1].Value;
-                    if (streamId == mixerStreamId)
-                        mixerVideoElement = childElement;
-                    else if (streamId == mixerPGMStreamId)
-                        pgmVideoElement = childElement;
+                    childElement.ElementDetach(0.0);
                 }
 
-                // Add video elements if they don't exist
-                if (mixerVideoElement == null)
-                {
-                    ((IMElements)foregroundElement).ElementsAdd("", "video", $"stream_id='{mixerStreamId}' h=1 w=1 show=1", out mixerVideoElement, 0.0);
-                }
-                else
-                {
-                    mixerVideoElement.ElementSet("", $"stream_id='{mixerStreamId}' h=1 w=1 show=1", 0.0);
-                }
-
-                if (pgmVideoElement == null)
-                {
-                    ((IMElements)foregroundElement).ElementsAdd("", "video", $"stream_id='{mixerPGMStreamId}' h=1 w=1 show=0", out pgmVideoElement, 0.0);
-                }
-                else
-                {
-                    pgmVideoElement.ElementSet("", $"stream_id='{mixerPGMStreamId}' h=1 w=1 show=0", 0.0);
-                }
+                ((IMElements)foregroundElement).ElementsAdd("", "video", $"stream_id='{mixerStreamId}' h=1 w=1 show=1", out MElement mixerVideoElement, 0.0);
+                ((IMElements)foregroundElement).ElementsAdd("", "video", $"stream_id='{mixerPGMStreamId}' h=1 w=1 show=0", out MElement pgmVideoElement, 0.0);
 
                 // Set up preview in panel15
                 m_masterMixer.PreviewWindowSet("", panel15.Handle.ToInt32());
